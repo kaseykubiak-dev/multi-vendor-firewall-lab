@@ -1,0 +1,181 @@
+! ============================================================
+! FortiGate Running Configuration — Multi-Vendor Firewall Lab
+! Platform: FortiGate-VM64-KVM v7.6.6, build 3652 (GA.M)
+! Eval license: FGVMEV series (3 interface / 3 policy / 3 route limits)
+! Site B: Internal 10.2.1.0/24 | DMZ 10.2.2.0/24
+! Guest zone not provisioned (eval 3-interface limit)
+!
+! SANITIZED: PSKs replaced with <PSK-PLACEHOLDER>
+!            WAN IPs replaced with <WAN-IP> and <PEER-WAN-IP>
+! ============================================================
+
+! --- INTERFACE CONFIGURATION ---
+
+config system interface
+edit "port1"
+ set alias "WAN"
+ set mode dhcp
+ set allowaccess ping https ssh
+ set vdom "root"
+next
+edit "port2"
+ set alias "Internal"
+ set ip 10.2.1.1 255.255.255.0
+ set allowaccess ping
+ set vdom "root"
+next
+edit "port3"
+ set alias "DMZ"
+ set ip 10.2.2.1 255.255.255.0
+ set allowaccess ping
+ set vdom "root"
+next
+! port4 (Guest) NOT configured — eval 3-interface limit
+end
+
+! --- DNS / FORTIGUARD ---
+
+config system dns
+ set primary 8.8.8.8
+ set secondary 8.8.4.4
+end
+
+config system fortiguard
+ set interface-select-method specify
+ set interface port1
+ set update-server-location us
+end
+
+! --- FIREWALL ADDRESS OBJECTS ---
+
+config firewall address
+edit "DMZ-Web-Host"
+ set subnet 10.2.2.10 255.255.255.255
+next
+end
+
+! --- VIRTUAL IPs (Static NAT — inbound to DMZ web server) ---
+
+config firewall vip
+edit "DMZ-Web-HTTP"
+ set extintf "port1"
+ set portforward enable
+ set mappedip 10.2.2.10
+ set extport 80
+ set mappedport 80
+ set protocol tcp
+next
+edit "DMZ-Web-HTTPS"
+ set extintf "port1"
+ set portforward enable
+ set mappedip 10.2.2.10
+ set extport 443
+ set mappedport 443
+ set protocol tcp
+next
+end
+
+! --- FIREWALL POLICIES ---
+! NOTE: Eval license limits to 3 policies maximum.
+! In production these would be split into more granular policies.
+
+config firewall policy
+! Policy 1: Internal + DMZ → WAN (combined outbound — eval workaround)
+! Also includes VPN tunnel interface for VPN traffic
+! Production: separate Internal→WAN and DMZ→WAN with DMZ restricted to specific update destinations
+edit 1
+ set name "Internal_DMZ_to_WAN"
+ set srcintf "port2" "port3" "SiteA-VPN"
+ set dstintf "port1" "SiteA-VPN"
+ set srcaddr "all"
+ set dstaddr "all"
+ set action accept
+ set schedule "always"
+ set service "ALL"
+ set nat enable
+next
+! Policy 2: WAN → DMZ (inbound web traffic via VIPs)
+edit 2
+ set name "WAN_to_DMZ"
+ set srcintf "port1"
+ set dstintf "port3"
+ set srcaddr "all"
+ set dstaddr "DMZ-Web-HTTP" "DMZ-Web-HTTPS"
+ set action accept
+ set schedule "always"
+ set service "HTTP" "HTTPS"
+next
+! Policy 3: Internal → DMZ (HTTP, HTTPS, SSH only)
+edit 3
+ set name "Internal_to_DMZ"
+ set srcintf "port2"
+ set dstintf "port3"
+ set srcaddr "all"
+ set dstaddr "all"
+ set action accept
+ set schedule "always"
+ set service "HTTP" "HTTPS" "SSH"
+next
+end
+
+! --- STATIC ROUTES ---
+
+config router static
+! Default route via WAN
+edit 1
+ set gateway <WAN-GATEWAY-IP>
+ set device "port1"
+next
+! VPN route — Site A Internal via tunnel interface
+edit 2
+ set dst 10.1.1.0 255.255.255.0
+ set device "SiteA-VPN"
+next
+end
+
+! --- VPN: PHASE 1 (IKE SA) ---
+! NOTE: Eval license forces DES encryption and overrides proposal settings.
+! Configured des-sha256 but eval saves as des-md5 des-sha1.
+! DH groups forced to 20/21 regardless of configuration.
+! Always verify with: show vpn ipsec phase1-interface
+! Production: aes256-sha256, DH Group 14+, PFS enabled
+
+config vpn ipsec phase1-interface
+edit "SiteA-VPN"
+ set interface "port1"
+ set peertype any
+ set proposal des-sha1
+ set remote-gw <PEER-WAN-IP>
+ set psksecret <PSK-PLACEHOLDER>
+ set ike-version 2
+ set keylife 86400
+next
+end
+
+! --- VPN: PHASE 2 (IPsec SA) ---
+! NOTE: src-subnet/dst-subnet (proxy IDs) cannot be set on eval license.
+! Defaults to 0.0.0.0/0 ↔ 0.0.0.0/0.
+! PFS disabled due to DH group alignment issues with ASA eval constraints.
+! Production: set specific proxy IDs, enable PFS with Group 14+
+
+config vpn ipsec phase2-interface
+edit "SiteA-VPN-P2"
+ set phase1name "SiteA-VPN"
+ set proposal des-sha1
+ set pfs disable
+next
+end
+
+! --- SYSLOG ---
+
+config log syslogd setting
+ set status enable
+ set server "<SYSLOG-SERVER-IP>"
+ set port 514
+ set facility local7
+end
+
+! --- CONFIG PERSISTENCE NOTE ---
+! FortiGate auto-saves on every "next" / "end" command.
+! There is no "write memory" equivalent.
+! Every change is immediately permanent.

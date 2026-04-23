@@ -1,0 +1,159 @@
+! ============================================================
+! Cisco ASAv Running Configuration — Multi-Vendor Firewall Lab
+! Platform: Cisco ASA 9.14(1)30 (ASAv)
+! Site A: Internal 10.1.1.0/24 | DMZ 10.1.2.0/24 | Guest 10.1.3.0/24
+!
+! SANITIZED: Passwords and PSKs replaced with <PLACEHOLDER>
+!            WAN IPs replaced with <WAN-IP> and <PEER-WAN-IP>
+! ============================================================
+
+! --- INTERFACE CONFIGURATION ---
+
+interface GigabitEthernet0/0
+ nameif OUTSIDE
+ security-level 0
+ ip address dhcp setroute
+ no shutdown
+
+interface GigabitEthernet0/1
+ nameif INSIDE
+ security-level 100
+ ip address 10.1.1.1 255.255.255.0
+ no shutdown
+
+interface GigabitEthernet0/2
+ nameif DMZ
+ security-level 50
+ ip address 10.1.2.1 255.255.255.0
+ no shutdown
+
+interface GigabitEthernet0/3
+ nameif GUEST
+ security-level 10
+ ip address 10.1.3.1 255.255.255.0
+ no shutdown
+
+! --- NETWORK OBJECTS (NAT and VPN) ---
+
+object network INSIDE-NET
+ subnet 10.1.1.0 255.255.255.0
+ nat (INSIDE,OUTSIDE) dynamic interface
+
+object network DMZ-NET
+ subnet 10.1.2.0 255.255.255.0
+ nat (DMZ,OUTSIDE) dynamic interface
+
+object network GUEST-NET
+ subnet 10.1.3.0 255.255.255.0
+ nat (GUEST,OUTSIDE) dynamic interface
+
+! Static NAT — DMZ web server inbound HTTP
+object network DMZ-WEBSERVER
+ host 10.1.2.10
+ nat (DMZ,OUTSIDE) static interface service tcp 80 80
+
+! Static NAT — DMZ web server inbound HTTPS
+object network DMZ-WEBSERVER-HTTPS
+ host 10.1.2.10
+ nat (DMZ,OUTSIDE) static interface service tcp 443 443
+
+! VPN NAT exemption objects
+object network SITE-A-Internal
+ subnet 10.1.1.0 255.255.255.0
+
+object network SITE-B-Internal
+ subnet 10.2.1.0 255.255.255.0
+
+! --- NAT EXEMPTION (VPN — must be above dynamic PAT rules) ---
+
+nat (INSIDE,OUTSIDE) source static SITE-A-Internal SITE-A-Internal \
+ destination static SITE-B-Internal SITE-B-Internal \
+ no-proxy-arp route-lookup
+
+! --- ACCESS CONTROL LISTS ---
+
+! INSIDE interface ACL
+access-list INSIDE-IN extended permit ip 10.1.1.0 255.255.255.0 any
+access-list INSIDE-IN extended permit tcp 10.1.1.0 255.255.255.0 10.1.2.0 255.255.255.0 eq 80
+access-list INSIDE-IN extended permit tcp 10.1.1.0 255.255.255.0 10.1.2.0 255.255.255.0 eq 443
+access-list INSIDE-IN extended permit tcp 10.1.1.0 255.255.255.0 10.1.2.0 255.255.255.0 eq 22
+access-group INSIDE-IN in interface INSIDE
+
+! DMZ interface ACL
+access-list DMZ-IN extended permit tcp 10.1.2.0 255.255.255.0 any eq 80
+access-list DMZ-IN extended permit tcp 10.1.2.0 255.255.255.0 any eq 443
+access-list DMZ-IN extended permit udp 10.1.2.0 255.255.255.0 any eq 53
+access-list DMZ-IN extended permit icmp 10.1.2.0 255.255.255.0 host 10.1.2.1
+access-list DMZ-IN extended deny ip 10.1.2.0 255.255.255.0 10.1.1.0 255.255.255.0
+access-group DMZ-IN in interface DMZ
+
+! GUEST interface ACL
+access-list GUEST-IN extended deny ip 10.1.3.0 255.255.255.0 10.1.1.0 255.255.255.0
+access-list GUEST-IN extended deny ip 10.1.3.0 255.255.255.0 10.1.2.0 255.255.255.0
+access-list GUEST-IN extended permit tcp 10.1.3.0 255.255.255.0 any eq 80
+access-list GUEST-IN extended permit tcp 10.1.3.0 255.255.255.0 any eq 443
+access-list GUEST-IN extended permit udp 10.1.3.0 255.255.255.0 any eq 53
+access-list GUEST-IN extended permit icmp 10.1.3.0 255.255.255.0 host 10.1.3.1
+access-group GUEST-IN in interface GUEST
+
+! OUTSIDE interface ACL (inbound to DMZ web server)
+access-list OUTSIDE-IN extended permit tcp any host 10.1.2.10 eq 80
+access-list OUTSIDE-IN extended permit tcp any host 10.1.2.10 eq 443
+access-group OUTSIDE-IN in interface OUTSIDE
+
+! VPN interesting traffic ACL
+! NOTE: using any4/any4 because FortiGate eval cannot set specific proxy IDs
+! Production: replace with specific subnets (10.1.1.0/24 ↔ 10.2.1.0/24)
+access-list VPN-TRAFFIC extended permit ip any4 any4
+
+! --- ICMP INSPECTION (required for stateful ICMP) ---
+
+policy-map global_policy
+ class inspection_default
+  inspect icmp
+
+! --- VPN CONFIGURATION ---
+
+! Phase 1: IKEv2 Policy
+! Note: DES forced by FortiGate eval license limitation
+! Production: use encryption aes-256, integrity sha-256, group 14+
+crypto ikev2 policy 10
+ encryption des
+ integrity sha
+ group 20
+ prf sha
+ lifetime seconds 86400
+
+! Enable IKEv2 on WAN interface
+crypto ikev2 enable OUTSIDE
+
+! Phase 1: Tunnel Group (peer definition and authentication)
+tunnel-group <PEER-WAN-IP> type ipsec-l2l
+tunnel-group <PEER-WAN-IP> ipsec-attributes
+ ikev2 local-authentication pre-shared-key <PSK-PLACEHOLDER>
+ ikev2 remote-authentication pre-shared-key <PSK-PLACEHOLDER>
+
+! Phase 2: IPsec proposal
+crypto ipsec ikev2 ipsec-proposal VPN-PROPOSAL
+ protocol esp encryption des
+ protocol esp integrity sha-1
+
+! Crypto map (ties everything together)
+crypto map VPNMAP 10 match address VPN-TRAFFIC
+crypto map VPNMAP 10 set peer <PEER-WAN-IP>
+crypto map VPNMAP 10 set ikev2 ipsec-proposal VPN-PROPOSAL
+crypto map VPNMAP interface OUTSIDE
+
+! Bypass inbound ACL for decrypted VPN traffic
+sysopt connection permit-vpn
+
+! --- SYSLOG ---
+
+logging enable
+logging host OUTSIDE <SYSLOG-SERVER-IP>
+logging trap informational
+logging facility 23
+
+! --- SAVE CONFIG ---
+! ASA does not auto-save. Run "write memory" after all changes.
+! write memory

@@ -1,0 +1,149 @@
+============================================================
+pfSense Configuration Notes — Multi-Vendor Firewall Lab
+Platform: pfSense CE 2.7.2
+Site C: Internal 10.3.1.0/24 | DMZ 10.3.2.0/24 | Guest 10.3.3.0/24
+        Management 192.168.60.200/24 (OPT3/em4 — Windows GUI access)
+
+pfSense configuration is GUI-based (webConfigurator). The raw
+config.xml is binary-adjacent and not human-readable as a reference.
+This file documents all settings as applied through the GUI.
+
+GUI Access: http://192.168.60.200 (from Windows host via VMnet8)
+Default credentials: admin / pfsense (change in production)
+============================================================
+
+
+INTERFACES
+==========
+
+Assigned in: Interfaces → Assignments
+
+  WAN (em0)
+    IPv4 Config: DHCP
+    Block private networks: disabled (lab — WAN is a private range)
+    Block bogon networks: disabled (lab)
+
+  LAN / Internal (em1)
+    IPv4: 10.3.1.1 / 24
+    DHCP Server: enabled, pool 10.3.1.100–10.3.1.200
+
+  OPT1 / DMZ (em2)
+    Description: DMZ
+    IPv4: 10.3.2.1 / 24
+    DHCP Server: enabled, pool 10.3.2.100–10.3.2.200
+
+  OPT2 / Guest (em3)
+    Description: Guest
+    IPv4: 10.3.3.1 / 24
+    DHCP Server: enabled, pool 10.3.3.100–10.3.3.200
+
+  OPT3 / Management (em4)
+    Description: Management
+    IPv4: 192.168.60.200 / 24
+    Connected to GNS3 Cloud (eth1 / VMnet8) for Windows GUI access
+
+
+FIREWALL RULES
+==============
+
+Rules are in: Firewall → Rules → [interface tab]
+Rule order matters — first match wins. Block rules above allow rules.
+
+  WAN
+    - Default block private networks: enabled (kept)
+    - Default block bogon networks: enabled (kept)
+    - Rule: Allow TCP from any to 10.3.2.10, port 80 (inbound HTTP to DMZ)
+    - Rule: Allow TCP from any to 10.3.2.10, port 443 (inbound HTTPS to DMZ)
+
+  LAN (Internal)
+    - Default allow-all IPv4 rule: KEPT (pfSense built-in)
+    - This is the deliberate lab deviation — production would restrict
+      to HTTP/S, DNS, NTP only per the security policy matrix
+
+  OPT1 (DMZ)
+    Block rules (above allow rules):
+    - Block: all traffic from DMZ to LAN net (10.3.1.0/24)
+    Allow rules:
+    - Allow TCP from DMZ net to any, port 80
+    - Allow TCP from DMZ net to any, port 443
+    - Allow UDP from DMZ net to any, port 53
+    - Allow ICMP from DMZ net to OPT1 address (10.3.2.1) only
+
+  OPT2 (Guest)
+    Block rules (above allow rules):
+    - Block: all traffic from Guest to LAN net (10.3.1.0/24)
+    - Block: all traffic from Guest to DMZ net (10.3.2.0/24)
+    Allow rules:
+    - Allow TCP from Guest net to any, port 80
+    - Allow TCP from Guest net to any, port 443
+    - Allow UDP from Guest net to any, port 53
+    - Allow ICMP from Guest net to OPT2 address (10.3.3.1) only
+
+  OPT3 (Management)
+    - Allow all IPv4 from Management net (lab management access)
+    NOTE: This rule must exist BEFORE applying changes — without it,
+    applying any rule change on OPT3 locks out GUI access.
+    Emergency recovery: console → pfctl -d → add rule → Apply → pfctl -e
+
+
+NAT
+===
+
+Outbound NAT: Firewall → NAT → Outbound
+  Mode: Automatic Outbound NAT (default)
+  This PATs all outbound traffic from LAN, DMZ, and Guest through the WAN IP.
+  No manual configuration required.
+
+Port Forwards (Inbound Static NAT): Firewall → NAT → Port Forward
+  Rule 1: WAN TCP port 80 → 10.3.2.10 port 80 (DMZ web server HTTP)
+  Rule 2: WAN TCP port 443 → 10.3.2.10 port 443 (DMZ web server HTTPS)
+  Both rules auto-generate a matching WAN firewall allow rule.
+
+
+SYSTEM / DNS
+============
+
+System → General Setup
+  DNS Servers: 8.8.8.8, 8.8.4.4
+  DNS Resolver: enabled (Services → DNS Resolver)
+  webConfigurator protocol: HTTP (reverted from HTTPS for lab simplicity)
+
+
+SYSLOG
+======
+
+Status → System Logs → Settings → Remote Logging Options
+  Enable: checked
+  Source address: default (any)
+  IP protocol: IPv4
+  Remote log servers: <SYSLOG-SERVER-IP>:514
+  Remote syslog contents: Everything
+
+
+OPERATIONAL NOTES
+=================
+
+1. APPLY CHANGES REQUIRED: Rule changes are not live until "Apply Changes"
+   is clicked. The button appears at the top of the rules page after edits.
+   Staged changes exist in the GUI but don't affect live traffic until applied.
+
+2. OPT INTERFACE DEFAULT DENY: LAN has a built-in allow-all rule. OPT
+   interfaces (DMZ, Guest, Management) have NO default rules — all traffic
+   is implicitly denied until explicit rules are added.
+
+3. RULE ORDER: pfSense processes rules top-down, first match wins. Block
+   rules must appear above allow rules to take effect. Use the drag handle
+   in the GUI to reorder.
+
+4. VPCS STATIC IPs: VPCS hosts don't reliably acquire DHCP in GNS3. Use
+   static assignment in VPCS console:
+     ip <address> <mask> <gateway>
+   Example: ip 10.3.1.10 255.255.255.0 10.3.1.1
+
+5. EMERGENCY FILTER DISABLE:
+     pfctl -d    (disables packet filter — all traffic passes)
+     pfctl -e    (re-enables packet filter)
+   Use from console if locked out of GUI due to a bad rule change.
+
+6. DHCP OVERRIDE: If DHCP is unreliable for GNS3 test hosts, disable
+   DHCP server on the interface and assign static IPs to all lab hosts.
